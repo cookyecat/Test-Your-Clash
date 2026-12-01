@@ -4,7 +4,7 @@ All source is bundled. No downloads, administrator privileges or shell command i
 import datetime, json, os, pathlib, plistlib, shutil, subprocess, sys, tempfile, uuid
 BASE=pathlib.Path(__file__).resolve().parent
 
-def build(destination):
+def build(destination, stop_previous=False):
     if sys.platform!='darwin':raise RuntimeError('Installer is for macOS only')
     destination=pathlib.Path(destination).expanduser().resolve()
     destination.parent.mkdir(parents=True,exist_ok=True)
@@ -26,6 +26,9 @@ def build(destination):
         # Local ad-hoc signing, not Developer ID signing or notarization.
         subprocess.run(['/usr/bin/codesign','--force','--deep','--sign','-',str(staged)],capture_output=True,check=True)
         subprocess.run(['/usr/bin/codesign','--verify','--deep','--strict',str(staged)],capture_output=True,check=True)
+        if stop_previous:
+            from launch import stop_installed
+            stop_installed(destination)
         if destination.exists():
             suffix=datetime.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
             backup=destination.with_name(destination.name+'.backup-'+suffix)
@@ -45,7 +48,7 @@ if __name__=='__main__':
     if sys.version_info<(3,9):raise RuntimeError('Python 3.9+ is required')
     test='--build-only' in sys.argv
     dest=(pathlib.Path(sys.argv[2]) if test else pathlib.Path.home()/'Applications/Network Status Helper.app')
-    app=build(dest)
+    app=build(dest, stop_previous=not test)
     if not test:
         register=pathlib.Path('/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister')
         if register.exists():subprocess.run([str(register),'-f',str(app)],check=False,capture_output=True)

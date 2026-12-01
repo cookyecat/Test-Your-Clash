@@ -8,7 +8,7 @@ import json, os, pathlib, re, secrets, signal, socket, subprocess, sys, threadin
 import urllib.parse, webbrowser, sqlite3, contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = '5.1.2'
+VERSION = '5.2.0'
 PORT = int(os.environ.get('NETDASH_PORT', '17890'))
 HOME = pathlib.Path.home()
 BASE = HOME / 'Library/Application Support/io.github.clash-verge-rev.clash-verge-rev'
@@ -784,6 +784,10 @@ def proxy_endpoints(text):
     commit();return result
 
 
+HTTPS_CONCURRENCY = (2, 4, 8, 16, 32)
+HTTPS_DEFAULT_WORKERS = 16
+
+
 def stability_catalog():
     raw=mihomo('/proxies')
     if raw.get('_error'):raise RuntimeError('无法读取 Mihomo 节点；请检查 Clash 是否运行')
@@ -815,7 +819,25 @@ def stability_catalog():
         group['direct_nodes']=[n['name'] for n in nodes if n['name'] in group['members']]
     return {'version':VERSION,'nodes':nodes,'groups':groups,'targets':STABILITY_TARGETS, 'mode':config.get('mode'),
             'max_nodes':MAX_BATCH_NODES,'max_samples':MAX_BATCH_SAMPLES,'rounds':[1,3,5,10,20],
-            'concurrency':[2,4,8],'capabilities':{'batch_revalidation':True,'targeted_retry':True,'continuous_monitor':True},'services':SERVICE_PRESETS,'timeout_ms':[3000,5000,8000]}
+            'concurrency':list(HTTPS_CONCURRENCY),'default_concurrency':HTTPS_DEFAULT_WORKERS,'capabilities':{'batch_revalidation':True,'targeted_retry':True,'continuous_monitor':True},'services':SERVICE_PRESETS,'timeout_ms':[3000,5000,8000]}
+
+
+_config_hash_lock = threading.Lock()
+_config_hash_key = _config_hash_value = None
+
+
+def config_digest(path):
+    global _config_hash_key, _config_hash_value
+    with _config_hash_lock:
+        try:
+            stat = path.stat()
+            key = (path, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if key != _config_hash_key:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                _config_hash_key, _config_hash_value = key, digest
+            return _config_hash_value
+        except FileNotFoundError:
+            return hashlib.sha256(b'').hexdigest()
 
 
 def context_fingerprint():
@@ -827,7 +849,6 @@ def context_fingerprint():
     if rc != 0:raise RuntimeError('无法读取当前网络路由')
     iface=re.search(r'interface:\s*(\S+)',out)
     gateway=re.search(r'gateway:\s*(\S+)',out)
-    cfg=read_text(BASE / 'clash-verge.yaml')
     raw=mihomo('/proxies')
     if raw.get('_error'):raise RuntimeError('Mihomo 节点列表不可用')
     groups = sorted((n, str(p.get('type','')), p.get('now'),
@@ -845,7 +866,7 @@ def context_fingerprint():
        'gateway':gateway.group(1) if gateway else '',
        'ports':{k:c.get(k) for k in ('mixed-port','port','socks-port','ipv6','interface-name')},
        'system_dns':resolvers,'system_proxy':proxy_text,
-       'config_hash':hashlib.sha256(cfg.encode()).hexdigest()}
+       'config_hash':config_digest(BASE/'clash-verge.yaml')}
     return hashlib.sha256(json.dumps(s,sort_keys=True).encode()).hexdigest()[:20],s['interface']
 
 
@@ -865,8 +886,8 @@ def validate_stability(payload,catalog):
     if not isinstance(target,str) or target not in STABILITY_TARGETS:raise ValueError('未知检测目标')
     if mode in ('https','both') and STABILITY_TARGETS[target].get('kind') and rounds>10:
         raise ValueError('服务端点每节点最多 10 轮')
-    concurrency=payload.get('concurrency',4)
-    if type(concurrency) is not int or concurrency not in (2,4,8):raise ValueError('并发数只支持 2、4 或 8')
+    concurrency=payload.get('concurrency',4 if mode=='icmp' else HTTPS_DEFAULT_WORKERS)
+    if type(concurrency) is not int or concurrency not in HTTPS_CONCURRENCY:raise ValueError('并发数只支持 2、4、8、16 或 32')
     # Service front doors are more sensitive than connectivity targets.
     concurrency=min(concurrency,2) if STABILITY_TARGETS[target].get('kind') else concurrency
     group=payload.get('group','')
@@ -1500,7 +1521,7 @@ def monitor_public_metric(summary):
 
 def monitor_session_metadata(job):
     with MONITOR_LOCK:
-        return {k:copy.deepcopy(v) for k,v in job.items() if k not in ('rows','owner_origin','revision','owns_probe_lock','_node_index')}
+        return {k:copy.deepcopy(v) for k,v in job.items() if k not in ('rows','owner_origin','revision','owns_probe_lock','_node_index','_recent','_row_revision')}
 
 
 def monitor_update_job(job,*,increments=None,**changes):
@@ -1515,11 +1536,13 @@ def monitor_persist_session(job):
     with MONITOR_LOCK:
         data = monitor_session_metadata(job)
         identity=job['id'];started=monitor_timestamp(job['started_at']);origin=job.get('owner_origin','')
-        rows=copy.deepcopy(job['rows'])
+        rows=list(job['rows'])
     with monitor_db() as db:
-        db.execute('INSERT INTO monitor_session(id,started,data,owner_origin) VALUES(?,?,?,?) '
-                   'ON CONFLICT(id) DO UPDATE SET data=excluded.data',
-                   (identity,started,json.dumps(data,ensure_ascii=False),origin))
+        metadata = json.dumps(data, ensure_ascii=False)
+        if db.execute('UPDATE monitor_session SET data=? WHERE id=?', (metadata,identity)).rowcount:
+            return
+        db.execute('INSERT INTO monitor_session(id,started,data,owner_origin) VALUES(?,?,?,?)',
+                   (identity,started,metadata,origin))
         for index,row in enumerate(rows):
             db.execute('INSERT INTO monitor_total(session_id,node_index,data) VALUES(?,?,?) '
                        'ON CONFLICT(session_id,node_index) DO NOTHING',
@@ -1612,11 +1635,20 @@ def monitor_record_samples(job,records,round_index,gap=False):
     """Commit a complete bounded wave and publish its counters only after success."""
     if not records:return
     with MONITOR_LOCK:
-        indices=job.setdefault('_node_index',{name:i for i,name in enumerate(job['options']['nodes'])})
+        if '_node_index' not in job:
+            job['_node_index'] = {name:i for i,name in enumerate(job['options']['nodes'])}
+        indices=job['_node_index']
+        recent = job.get('_recent')
+        if recent is None:
+            recent = job['_recent'] = [() for _ in job['rows']]
+        additions = []
         changed={};inserts=[];latest=job.get('last_sample_at')
         for name,sample in records:
             stamp=monitor_timestamp(sample['at']);index=indices[name]
-            row=changed.setdefault(index,copy.deepcopy(job['rows'][index]))
+            if index not in changed:
+                original = job['rows'][index]
+                changed[index] = {**original, 'icmp':original['icmp'].copy(), 'https':original['https'].copy()}
+            row=changed[index]
             sample_gap=bool(sample.get('gap_before',gap))
             for kind in ('https','icmp'):
                 if kind in sample:monitor_metric_add(row[kind],sample[kind],monitor_timestamp(sample[kind].get('at')) or stamp,sample_gap)
@@ -1629,12 +1661,21 @@ def monitor_record_samples(job,records,round_index,gap=False):
                 values.extend([MONITOR_STATES.get(result.get('state'),3),ms if type(ms) in (int,float) and math.isfinite(ms) and ms>=0 else None])
             observed=[monitor_timestamp(sample.get(k,{}).get('at')) or stamp if k in sample else None for k in ('https','icmp')]
             inserts.append((job['id'],index,stamp,sample.get('round',round_index),*values,int(sample_gap),*observed,sample.get('address')))
+            additions.append((index, monitor_sample_view(stamp,*values,*observed,sample.get('address'))))
             if not latest or stamp>=monitor_timestamp(latest):latest=sample['at']
         with monitor_db() as db:
             db.executemany('INSERT INTO monitor_sample(session_id,node_index,ts,round,h_state,h_ms,i_state,i_ms,gap_before,h_ts,i_ts,i_address) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',inserts)
             db.executemany('UPDATE monitor_total SET data=? WHERE session_id=? AND node_index=?',[(json.dumps(row,ensure_ascii=False),job['id'],index) for index,row in changed.items()])
-        for index,row in changed.items():job['rows'][index]=row
-        job['completed_samples']+=len(records);job['last_sample_at']=latest;job['revision']=job.get('revision',0)+1
+        revision = job.get('revision',0)+1
+        if '_row_revision' not in job:
+            job['_row_revision'] = [0]*len(job['rows'])
+        for index,row in changed.items():
+            job['rows'][index] = row
+            job['_row_revision'][index] = revision
+        for index,sample in additions:
+            recent[index] = (sample,) + recent[index][:23]
+        job.update(completed_samples=job['completed_samples']+len(records),last_sample_at=latest,revision=revision)
+
 
 
 def normalize_monitor_address(host):
@@ -1664,7 +1705,7 @@ def validate_monitor(payload,catalog=None):
     intervals=MONITOR_ICMP_INTERVALS if icmp else (15,30,60,300)
     if type(interval) is not int or interval not in intervals:raise ValueError('请选择列表中的探测间隔')
     if type(duration) is not int or duration not in (0,1800,7200,28800,86400):raise ValueError('请选择 30 分钟、2 小时、8 小时、24 小时或直到停止')
-    concurrency=payload.get('concurrency',128 if icmp else 4);timeout=payload.get('timeout_ms',1000 if icmp else 5000)
+    concurrency=payload.get('concurrency',128 if icmp else HTTPS_DEFAULT_WORKERS);timeout=payload.get('timeout_ms',1000 if icmp else 5000)
     if icmp and (type(concurrency) is not int or concurrency not in MONITOR_ICMP_CONCURRENCY):raise ValueError('请选择列表中的并发数量')
     if icmp and (type(timeout) is not int or timeout not in MONITOR_ICMP_TIMEOUTS):raise ValueError('请选择列表中的超时时间')
     if source=='addresses':
@@ -1682,7 +1723,7 @@ def validate_monitor(payload,catalog=None):
         return {'source':source,'addresses':addresses,'nodes':[a['host'] for a in addresses],'group':'','mode':'icmp',
                 'target':'cloudflare','timeout_ms':timeout,'concurrency':concurrency,'interval_seconds':interval,'duration_seconds':duration}
     # Reuse catalog/group membership while giving ICMP its own resource limits.
-    adjusted={**payload,'rounds':1,'purpose':'custom','parent_id':None}
+    adjusted={**payload,'concurrency':concurrency,'rounds':1,'purpose':'custom','parent_id':None}
     if icmp:adjusted.update(timeout_ms=3000,concurrency=4)
     base=validate_stability(adjusted,catalog or {'nodes':[],'groups':{}})
     if base['mode']!='icmp' and STABILITY_TARGETS[base['target']].get('kind') and interval<60:raise ValueError('AI 服务目标的持续探测间隔至少 60 秒')
@@ -1747,7 +1788,7 @@ def monitor_can_stop(job,owner,override=False):
 def monitor_window_summaries(job,anchor,connection=None):
     anchor=monitor_timestamp(monitor_iso(anchor))
     identity=job['id']
-    with MONITOR_LOCK:cached=copy.deepcopy(MONITOR_VIEW_CACHE.get(identity))
+    with MONITOR_LOCK:cached=MONITOR_VIEW_CACHE.get(identity)
     # A single grouped SQL query per window, never one scan per node. Cache also
     # bounds polling cost for large subscriptions between finished waves.
     revision=job.get('revision',0)
@@ -1760,9 +1801,30 @@ def monitor_window_summaries(job,anchor,connection=None):
         watermark=db.execute('SELECT COALESCE(MAX(rowid),0) FROM monitor_sample').fetchone()[0]
         retained=db.execute('SELECT value FROM monitor_meta WHERE key=?',('retained_after',)).fetchone()
         retained=retained[0] if retained else anchor-MONITOR_RAW_SECONDS
+        started = monitor_timestamp(job['started_at'])
+        whole_session = None
         for label,duration in (('15m',900),('1h',3600),('24h',86400)):
-            start=anchor-duration;needed=max(start,monitor_timestamp(job['started_at']))
+            start=anchor-duration;needed=max(start,started)
             complete=retained<=needed+0.000001
+            if start <= started and complete:
+                if whole_session is None:
+                    whole_session = []
+                    for row in job['rows']:
+                        metrics = {}
+                        for kind in ('https','icmp'):
+                            total = row[kind]
+                            metric = monitor_empty_metric()
+                            for key in ('tested','ok','failed','errors','skipped','mean_ms','last_state'):
+                                metric[key] = total[key]
+                            metric.update(failure_pct=round(100*total['failed']/total['tested'],3) if total['tested'] else None,
+                                          max_failure_streak=None,current_failure_streak=None,max_failure_span_seconds=None)
+                            metrics[kind] = monitor_public_metric(metric)
+                        whole_session.append(metrics)
+                bounds = {'from':monitor_iso(start),'to':monitor_iso(anchor),
+                           'coverage_start':monitor_iso(started),'complete':True}
+                for windows,metrics in zip(result,whole_session):
+                    windows[label] = {**bounds,**metrics}
+                continue
             for windows in result:
                 windows[label]={'from':monitor_iso(start),'to':monitor_iso(anchor),'coverage_start':monitor_iso(max(needed,retained)),
                                 'complete':complete,'https':monitor_empty_metric(),'icmp':monitor_empty_metric()}
@@ -1787,7 +1849,7 @@ def monitor_window_summaries(job,anchor,connection=None):
                 for kind in ('https','icmp'):windows[label][kind]=monitor_public_metric(windows[label][kind])
     with MONITOR_LOCK:
         MONITOR_VIEW_CACHE[identity]={'revision':revision,'state':job.get('state'),'anchor':anchor,'watermark':watermark,
-                                    'computed_at':time.monotonic(),'rows':copy.deepcopy(result)}
+                                    'computed_at':time.monotonic(),'rows':result}
         while len(MONITOR_VIEW_CACHE)>12:MONITOR_VIEW_CACHE.pop(next(iter(MONITOR_VIEW_CACHE)))
     return result,anchor,watermark
 
@@ -1816,23 +1878,59 @@ def monitor_timeline(job,node,anchor,connection=None,watermark=None):
     return buckets
 
 
-def monitor_view(owner=None,override=False,session_id=None,node=None):
+def monitor_cursor(job):
+    return f"{job['id']}:{job.get('revision',0)}:{job['state']}"
+
+
+def public_monitor_row(row,recent):
+    return {**row,'https':monitor_public_metric(row['https']),'icmp':monitor_public_metric(row['icmp']),'recent':recent}
+
+
+def monitor_changes(job,since):
+    cursor = monitor_cursor(job)
+    progress = {'cursor':cursor,'round':job['round'],'rounds_completed':job['rounds_completed']}
+    if since == cursor:
+        return {**progress,'unchanged':True}
+    identity,sep,tail = since.partition(':')
+    revision,_,state = tail.partition(':')
+    if not (sep and identity==job['id'] and state==job['state']=='running'
+            and revision.isascii() and revision.isdigit() and len(revision)<20 and '_row_revision' in job):
+        return None
+    base = int(revision)
+    if base>=job['revision']:return None
+    return {**progress,'changed_rows':[public_monitor_row(job['rows'][i],job['_recent'][i])
+            for i,last_change in enumerate(job['_row_revision']) if last_change>base]}
+
+
+def monitor_view(owner=None,override=False,session_id=None,node=None,live=False,since=None):
     try:load_monitor_history()
     except (OSError,sqlite3.Error,ValueError):
         raise RuntimeError('无法读取持续探测记录，请检查本机磁盘空间与文件权限；其他诊断仍可使用')
+    if live and since and not node:
+        with MONITOR_LOCK:
+            job = MONITOR_JOB
+            if job and (not session_id or session_id==job['id']):
+                changes = monitor_changes(job,since)
+                if changes is not None:return changes
     # Establish one WAL read snapshot while totals and raw rows are synchronized,
     # then release the worker lock before potentially expensive aggregation.
     # A separate read lock lets simultaneous pages share the rolling cache.
-    with MONITOR_READ_LOCK:
+    with contextlib.nullcontext() if live else MONITOR_READ_LOCK:
         with monitor_db() as db:
             with MONITOR_LOCK:
                 db.execute('BEGIN')
                 db.execute('SELECT value FROM monitor_meta LIMIT 1').fetchone()
-                current=copy.deepcopy(MONITOR_JOB)
-            return monitor_view_snapshot(current,db,owner,override,session_id,node)
+                current = None
+                if MONITOR_JOB:
+                    current = dict(MONITOR_JOB)
+                    # Writers replace committed rows and bounded recent tuples atomically.
+                    current['rows'] = list(MONITOR_JOB['rows'])
+                    if '_recent' in current:
+                        current['_recent'] = list(current['_recent'])
+            return monitor_view_snapshot(current,db,owner,override,session_id,node,live)
 
 
-def monitor_view_snapshot(current,db,owner=None,override=False,session_id=None,node=None):
+def monitor_view_snapshot(current,db,owner=None,override=False,session_id=None,node=None,live=False):
     job=current if not session_id or (current and current['id']==session_id) else monitor_load_session(session_id,db)
     if session_id and not job:raise ValueError('持续探测记录已不存在')
     active=None
@@ -1846,18 +1944,26 @@ def monitor_view_snapshot(current,db,owner=None,override=False,session_id=None,n
         history.append({k:entry.get(k) for k in ('id','state','started_at','finished_at','last_sample_at','options','completed_samples','reason')})
     if job:
         anchor=time.time() if job.get('state')=='running' else monitor_timestamp(job.get('finished_at') or job['started_at'])
-        windows,as_of,watermark=monitor_window_summaries(job,anchor,db)
-        selected=node if node in job['options']['nodes'] else job['options']['nodes'][0]
-        timeline=monitor_timeline(job,selected,as_of,db,watermark)
-        recent=monitor_recent_samples(job,selected,db)
+        selected = node if node in job['options']['nodes'] else job['options']['nodes'][0]
+        detail = node == selected
+        token = monitor_cursor(job)
+        if not live:
+            windows,as_of,watermark = monitor_window_summaries(job,anchor,db)
+            timeline = monitor_timeline(job,selected,as_of,db,watermark)
+            job.update(as_of_at=monitor_iso(as_of),timeline_node=selected)
+        recent = job.get('_recent')
+        if recent is None:
+            recent = monitor_recent_rows(job,db)
+        detail_samples = monitor_recent_samples(job,node,db) if detail else None
         for index,row in enumerate(job['rows']):
-            row['https']=monitor_public_metric(row['https']);row['icmp']=monitor_public_metric(row['icmp'])
-            row['windows']=windows[index];row['timeline']=timeline if row['name']==selected else []
-            row['recent']=recent if row['name']==selected else monitor_recent_samples(job,row['name'],db)
+            row = public_monitor_row(row,detail_samples if detail and row['name']==selected else recent[index])
+            job['rows'][index] = row
+            if not live:
+                row['windows']=windows[index];row['timeline']=timeline if row['name']==selected else []
+        job['cursor'] = token
         job['elapsed_seconds']=max(0,round(anchor-monitor_timestamp(job['started_at']),1))
         job['can_stop']=monitor_can_stop(job,owner,override)
-        job['as_of_at']=monitor_iso(as_of);job['timeline_node']=selected
-        for private in ('owner_origin','revision','owns_probe_lock','_node_index'):job.pop(private,None)
+        for private in ('owner_origin','revision','owns_probe_lock','_node_index','_recent','_row_revision'):job.pop(private,None)
     return {'monitor':job,'active':active,'history':history,'capabilities':monitor_capabilities()}
 
 
@@ -1867,17 +1973,38 @@ def monitor_capabilities():
             'icmp_timeouts':list(MONITOR_ICMP_TIMEOUTS)}
 
 
+_sample_states = (None,'ok','fail','error','skipped')
+_sample_labels = (None,'回包','未回包','采集错误','未执行')
+_sample_columns = 'ts,h_state,h_ms,i_state,i_ms,h_ts,i_ts,i_address'
+
+
+def monitor_sample_view(stamp,hs,hm,is_,im,ht,it,address):
+    timestamp = monitor_iso(stamp)
+    sample = {'at':timestamp,'address':address}
+    for kind,state,ms,at in (('https',hs,hm,ht),('icmp',is_,im,it)):
+        if state and at is not None:
+            sample[kind] = {'state':_sample_states[state], 'ms':ms if state==1 else None,
+                            'at':timestamp if at==stamp else monitor_iso(at), 'label':_sample_labels[state]}
+    return sample
+
+
 def monitor_recent_samples(job,node,db):
-    index=job['options']['nodes'].index(node);result=[]
-    states={1:'ok',2:'fail',3:'error',4:'skipped'}
-    labels={1:'回包',2:'未回包',3:'采集错误',4:'未执行'}
-    query='SELECT ts,h_state,h_ms,i_state,i_ms,h_ts,i_ts,i_address FROM monitor_sample WHERE session_id=? AND node_index=? ORDER BY ts DESC,rowid DESC LIMIT 60'
-    for stamp,hs,hm,is_,im,ht,it,address in db.execute(query,(job['id'],index)):
-        sample={'at':monitor_iso(stamp),'address':address}
-        for kind,state,ms,at in (('https',hs,hm,ht),('icmp',is_,im,it)):
-            if state and at is not None:sample[kind]={'state':states.get(state,'error'),'ms':ms if state==1 else None,'at':monitor_iso(at),'label':labels.get(state,'采集错误')}
-        result.append(sample)
-    return result
+    index=job['options']['nodes'].index(node)
+    query=f'SELECT {_sample_columns} FROM monitor_sample WHERE session_id=? AND node_index=? ORDER BY ts DESC,rowid DESC LIMIT 60'
+    return [monitor_sample_view(*record) for record in db.execute(query,(job['id'],index))]
+
+
+def monitor_recent_rows(job,db):
+    # Historical sessions use one indexed, bounded lookup per node in a single SQL statement.
+    query = f"""SELECT t.node_index,{_sample_columns} FROM monitor_total t CROSS JOIN monitor_sample s
+                WHERE t.session_id=? AND s.rowid IN (
+                    SELECT rowid FROM monitor_sample WHERE session_id=t.session_id AND node_index=t.node_index
+                    ORDER BY ts DESC,rowid DESC LIMIT 24)
+                ORDER BY t.node_index,s.ts DESC,s.rowid DESC"""
+    rows = [[] for _ in job['rows']]
+    for index,*sample in db.execute(query,(job['id'],)):
+        rows[index].append(monitor_sample_view(*sample))
+    return rows
 
 
 def start_monitor(payload,owner):
@@ -1909,6 +2036,7 @@ def start_monitor(payload,owner):
              'rows':[{'name':n,'label':labels.get(n,n),'host':n if options.get('source')=='addresses' else eps.get(n,{}).get('server'),
                       'address':n if options.get('source')=='addresses' else eps.get(n,{}).get('server'),
                       'last_sample_at':None,'https':monitor_empty_metric(),'icmp':monitor_empty_metric()} for n in options['nodes']]}
+        job['_recent'] = [() for _ in job['rows']]
         monitor_persist_session(job);monitor_prune(started)
         with MONITOR_LOCK:
             MONITOR_JOB=job;MONITOR_OWNER_ORIGIN=origin;MONITOR_CANCEL.clear()
@@ -1943,27 +2071,15 @@ def monitor_schedule_next(previous_due,completed_at,interval):
     return following+missed*interval,missed
 
 
-def monitor_icmp_worker(options,context,iface,endpoints):
-    """Independent target clocks: a timeout occupies only that target's slot."""
-    job=MONITOR_JOB;interval=options['interval_seconds'];started=monitor_timestamp(job['started_at'])
-    deadline=monitor_timestamp(job.get('deadline_at')) or float('inf')
+def monitor_icmp_targets(options,iface,endpoints,deadline):
     grouped={}
     for name in options['nodes']:
         endpoint=endpoints.get(name) if options.get('source','nodes')=='nodes' else None
         key=json.dumps({'server':endpoint.get('server'),'dialer-proxy':endpoint.get('dialer-proxy')} if endpoint else {'name':name},sort_keys=True)
         target=grouped.setdefault(key,{'names':[],'host':name if options.get('source')=='addresses' else (endpoint or {}).get('server'),
-                                       'endpoint':endpoint,'due':started,'completed':0,'missed':0,'gap':False,'ingress':None,'expires':0})
+                                       'endpoint':endpoint,'ingress':None,'expires':0})
         target['names'].append(name)
-    targets=list(grouped.values());queue=[(started,i,i) for i in range(len(targets))];heapq.heapify(queue)
-    serial=len(targets);pending={};wave=[];invalid=False;last_clock=started
-    last_flush=time.monotonic();last_checked=last_flush;last_persist=last_flush;last_prune=last_flush
-    monitor_update_job(job,schedule='independent',unique_targets=len(targets))
-    def check_context():
-        nonlocal invalid,last_checked
-        try:invalid=invalid or monitor_icmp_context(options)[0]!=context
-        except RuntimeError:invalid=True
-        last_checked=time.monotonic()
-        return not invalid
+    targets=list(grouped.values())
     def measure(target):
         if MONITOR_CANCEL.is_set() or time.time()>=deadline:return None
         if target['ingress'] is None or time.monotonic()>=target['expires']:
@@ -1982,181 +2098,182 @@ def monitor_icmp_worker(options,context,iface,endpoints):
         address=ingress.get('ip') or target['host']
         return {'at':stamp,'icmp':result,'address':address,'interface':ingress.get('interface'),
                 'measurement_key':str(ingress.get('interface') or iface)+'|'+str(address)}
-    def add_missed(target,amount):
-        if amount<=0:return
-        target['missed']+=amount;target['gap']=True
-        monitor_update_job(job,increments={'missed_samples':amount*len(target['names'])},missed_intervals=max(t['missed'] for t in targets))
-    def collect(future,target_index,scheduled_due):
-        nonlocal serial
-        target=targets[target_index];sample=future.result()
-        finished=time.time();following,missed=monitor_schedule_next(scheduled_due,finished,interval)
-        # A long in-flight timeout/sleep already leaves a gap before this
-        # observation. Break its streak now, not on the next healthy cadence.
-        add_missed(target,missed);target['due']=following
-        if sample is not None:
-            target['completed']+=1
-            sample['round']=target['completed'];sample['gap_before']=target['gap'];target['gap']=False
-            wave.extend((name,copy.deepcopy(sample)) for name in target['names'])
-            if sample['icmp'].get('state') in ('ok','fail'):monitor_update_job(job,increments={'physical_samples':1})
-        if following<deadline:heapq.heappush(queue,(following,serial,target_index));serial+=1
-    def flush():
-        nonlocal last_flush
-        if not wave:return
-        check_context()
-        if invalid:
-            for _,sample in wave:sample['icmp']={'state':'error','ms':None,'error':'context_unverified','label':'网络路径已变化','at':sample['at']}
-        monitor_record_samples(job,wave,0);wave.clear()
-        monitor_update_job(job,rounds_completed=min(t['completed'] for t in targets),round=max(t['completed'] for t in targets))
-        last_flush=time.monotonic()
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=options['concurrency']) as pool:
-            while not MONITOR_CANCEL.is_set() and not invalid:
-                current=time.time()
-                if current<last_clock-2:
-                    monitor_update_job(job,state='interrupted',reason='系统时间已回拨');break
-                last_clock=current
-                if current>=deadline:break
-                if time.monotonic()-last_checked>=10 and not check_context():break
-                ready=[future for future in pending if future.done()]
-                for future in ready:
-                    target_index,scheduled_due=pending.pop(future);collect(future,target_index,scheduled_due)
-                dispatch_due=bool(queue and queue[0][0]<=time.time())
-                if wave and (len(wave)>=512 or time.monotonic()-last_flush>=1 or not pending and not dispatch_due):flush()
-                if invalid:break
-                while len(pending)<options['concurrency'] and queue and queue[0][0]<=time.time() and not MONITOR_CANCEL.is_set():
-                    due,_,index=heapq.heappop(queue);target=targets[index];current=time.time()
-                    if current>=deadline:break
-                    missed=max(0,int((current-due)//interval));add_missed(target,missed);due+=missed*interval
-                    pending[pool.submit(measure,target)]=(index,due)
-                monitor_update_job(job,phase='testing' if pending else 'waiting',in_flight=len(pending),
-                                   next_sample_at=monitor_iso(queue[0][0]) if queue else None)
-                tick=time.monotonic()
-                if tick-last_persist>=5:monitor_persist_session(job);last_persist=tick
-                if tick-last_prune>=60:monitor_prune(time.time());last_prune=tick
-                if not pending and not queue:break
-                wait=.05 if pending else min(.25,max(0,queue[0][0]-time.time()),max(0,deadline-time.time()))
-                if pending:concurrent.futures.wait(pending,timeout=wait,return_when=concurrent.futures.FIRST_COMPLETED)
-                else:MONITOR_CANCEL.wait(wait)
-            # Active subprocesses have their own bounded deadline. Save the work
-            # already sent; no new address is dispatched after stop/deadline.
-            for future in concurrent.futures.as_completed(list(pending)):
-                index,due=pending[future];collect(future,index,due)
-            pending.clear();flush()
-        if invalid:monitor_update_job(job,state='interrupted',reason='网络路径或节点入口已变化')
-    except (OSError,sqlite3.Error):
-        monitor_update_job(job,state='interrupted',reason='无法保存新的探测记录',persistence='error')
-    except Exception:
-        monitor_update_job(job,state='interrupted',reason='本机探测异常')
-    finally:
-        state=job['state']
-        if state=='running':state='cancelled' if MONITOR_CANCEL.is_set() else 'done'
-        monitor_update_job(job,state=state,phase='finished',finished_at=monitor_iso(time.time()),next_sample_at=None,in_flight=0)
-        try:monitor_persist_session(job);monitor_prune(time.time())
-        except (OSError,sqlite3.Error):monitor_update_job(job,persistence='error')
-        with MONITOR_LOCK:MONITOR_VIEW_CACHE.clear()
+    return targets,measure
+
+
+def monitor_https_targets(options,iface,endpoints,deadline):
+    targets = [{'names':[name]} for name in options['nodes']]
+    # Combined-mode nodes sharing an ingress reuse its resolution and ping for the same round.
+    registry_lock = threading.Lock()
+    ingress_slots, ping_slots = {}, {}
+
+    def once(slots,key,round_id,probe):
+        with registry_lock:
+            if key not in slots:
+                slots[key] = {'lock':threading.Lock()}
+            slot = slots[key]
+        with slot['lock']:
+            if slot.get('round') != round_id:
+                slot.update(value=probe(),round=round_id)
+            return slot['value']
+
+    def measure(target):
+        if MONITOR_CANCEL.is_set() or time.time()>=deadline:return None
+        name = target['names'][0]
+        result = https_sample(name,options['target'],options['timeout_ms'])
+        result['at'] = monitor_iso(time.time())
+        sample = {'https': result, 'at':result['at']}
+        if options['mode']=='both':
+            endpoint = endpoints.get(name)
+            round_id = target['completed'] + 1
+            ingress = once(ingress_slots,json.dumps(endpoint,sort_keys=True),round_id,lambda:resolve_ingress(endpoint,iface))
+            key = (ingress.get('ip'),ingress.get('interface'),ingress.get('reason'))
+            def ping():
+                response = icmp_sample(ingress,options['timeout_ms'])
+                return {**response,'at':monitor_iso(time.time())}
+            sample['icmp'] = once(ping_slots,key,round_id,ping)
+            sample['at'] = monitor_iso(time.time())
+        return sample
+    return targets,measure
+
+
+CONTEXT_CHECK_SECONDS = 15
 
 
 def monitor_worker(options,context,iface,endpoints):
-    if options['mode']=='icmp':return monitor_icmp_worker(options,context,iface,endpoints)
-    job=MONITOR_JOB;interval=options['interval_seconds'];due=monitor_timestamp(job['started_at'])
-    deadline=monitor_timestamp(job.get('deadline_at')) or float('inf')
-    last_clock=due;gap_pending=False
-    try:
-        while not MONITOR_CANCEL.is_set():
-            current=time.time()
-            if current<last_clock-2:
-                monitor_update_job(job,state='interrupted',phase='finished',finished_at=monitor_iso(current),next_sample_at=None,reason='系统时间向前回拨，已结束本次记录');break
-            last_clock=current
-            if current>=deadline:
-                if due<deadline:monitor_update_job(job,increments={'missed_intervals':max(0,math.ceil((deadline-due)/interval))})
-                break
-            if current<due:
-                monitor_update_job(job,phase='waiting',next_sample_at=monitor_iso(due))
-                MONITOR_CANCEL.wait(min(1,due-current,deadline-current));continue
-            if current-due>=interval:
-                missed=int((current-due)//interval);monitor_update_job(job,increments={'missed_intervals':missed});due+=missed*interval;gap_pending=True
-            try:new_context,_=context_fingerprint()
-            except RuntimeError:
-                monitor_update_job(job,state='interrupted',phase='finished',finished_at=monitor_iso(time.time()),next_sample_at=None,reason='无法校验本机网络环境，已结束本次记录');break
-            if new_context!=context:
-                monitor_update_job(job,state='interrupted',phase='finished',finished_at=monitor_iso(time.time()),next_sample_at=None,reason='网络或代理配置变化，已结束本次记录');break
-            round_index=monitor_update_job(job,increments={'round':1},phase='testing',next_sample_at=None);round_started=time.monotonic()
-            names=options['nodes'];shift=(round_index-1)%len(names);node_iter=iter(names[shift:]+names[:shift]);wave=[]
-            ping_cache={};ping_locks={};ingress_cache={};ingress_locks={};ping_registry_lock=threading.Lock()
-            def measure(name):
-                if MONITOR_CANCEL.is_set():return None
-                sample={}
-                if options['mode'] in ('https','both'):
-                    sample['https']=https_sample(name,options['target'],options['timeout_ms'])
-                    sample['https']['at']=monitor_iso(time.time())
-                if options['mode'] in ('icmp','both'):
-                    endpoint=endpoints.get(name);endpoint_key=json.dumps(endpoint,sort_keys=True)
-                    with ping_registry_lock:ingress_lock=ingress_locks.setdefault(endpoint_key,threading.Lock())
-                    with ingress_lock:
-                        if endpoint_key not in ingress_cache:ingress_cache[endpoint_key]=resolve_ingress(endpoint,iface)
-                        ing=ingress_cache[endpoint_key]
-                    key=(ing.get('ip'),ing.get('interface'),ing.get('reason'))
-                    with ping_registry_lock:lock=ping_locks.setdefault(key,threading.Lock())
-                    with lock:
-                        if key not in ping_cache:
-                            ping_cache[key]=icmp_sample(ing,options['timeout_ms'])
-                            ping_cache[key]['at']=monitor_iso(time.time())
-                        sample['icmp']=copy.deepcopy(ping_cache[key])
-                sample['at']=monitor_iso(time.time())
-                return name,sample
-            invalid=False;local_error=False;context_check=time.monotonic();wave_count=0
-            def flush_wave():
-                nonlocal invalid,wave_count,context_check
-                try:invalid=invalid or context_fingerprint()[0]!=context
-                except RuntimeError:invalid=True
-                context_check=time.monotonic()
-                for name,sample in wave:
-                    if invalid:
-                        for kind in ('https','icmp'):
-                            if kind in sample:sample[kind]={'state':'error','ms':None,'error':'context_unverified','at':sample[kind].get('at',sample['at'])}
-                monitor_record_samples(job,wave,round_index,gap_pending)
-                wave_count+=len(wave);wave.clear()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=options['concurrency']) as pool:
-                pending={}
-                def fill():
-                    while len(pending)<options['concurrency'] and not MONITOR_CANCEL.is_set() and not invalid and not local_error and time.time()<deadline:
-                        name=next(node_iter,None)
-                        if name is None:break
-                        pending[pool.submit(measure,name)]=name
-                fill()
-                while pending:
-                    ready,_=concurrent.futures.wait(pending,timeout=.25,return_when=concurrent.futures.FIRST_COMPLETED)
-                    for future in ready:
-                        pending.pop(future);result=future.result()
-                        if result:
-                            wave.append(result)
-                            local_error=local_error or result[1].get('https',{}).get('error')=='local_api'
-                    if wave and (time.monotonic()-context_check>=10 or len(wave)>=32):flush_wave()
-                    fill()
-            flush_wave()
-            gap_pending=False
-            monitor_update_job(job,increments={'rounds_completed':int(wave_count==len(names))},last_round_seconds=round(time.monotonic()-round_started,3))
-            if invalid:
-                monitor_update_job(job,state='interrupted',phase='finished',finished_at=monitor_iso(time.time()),next_sample_at=None,reason='环境变化后的样本未计入失败率，已结束本次记录');break
-            if local_error:
-                monitor_update_job(job,state='interrupted',phase='finished',finished_at=monitor_iso(time.time()),next_sample_at=None,reason='本机控制接口不可用，已结束本次记录');break
-            completed=time.time();due,missed=monitor_schedule_next(due,completed,interval)
-            gap_pending=missed>0
-            monitor_update_job(job,increments={'missed_intervals':missed},phase='waiting',next_sample_at=monitor_iso(due) if due<deadline else None)
-            monitor_persist_session(job);monitor_prune(completed)
-    except (OSError,sqlite3.Error):
-        monitor_update_job(job,state='interrupted',phase='finished',finished_at=monitor_iso(time.time()),next_sample_at=None,reason='无法保存新的探测记录，已停止',persistence='error')
-    except Exception:
-        monitor_update_job(job,state='interrupted',phase='finished',finished_at=monitor_iso(time.time()),next_sample_at=None,reason='本机探测异常，已保留完成的记录')
-    finally:
+    job = MONITOR_JOB
+    interval = options['interval_seconds']
+    started = monitor_timestamp(job['started_at'])
+    deadline = monitor_timestamp(job.get('deadline_at')) or float('inf')
+    icmp = options['mode']=='icmp'
+    prepare = monitor_icmp_targets if icmp else monitor_https_targets
+    targets,measure = prepare(options,iface,endpoints,deadline)
+    for target in targets:
+        target.update(completed=0, missed=0)
+    queue = [(started,i) for i in range(len(targets))]
+    pending, wave = {}, []
+    last_flush = last_check = last_persist = last_prune = time.monotonic()
+    last_clock = started
+    round_started = last_flush
+    reason = None
+    invalid = False
+    check = None
+    monitor_update_job(job,schedule='independent',unique_targets=len(targets))
+
+    def collect(future):
+        nonlocal reason
+        index,due,skipped = pending.pop(future)
+        target = targets[index]
+        sample = future.result()
+        following,missed = monitor_schedule_next(due,min(time.time(),deadline),interval)
+        missed += skipped
+        if missed:
+            target['missed'] += missed
+            monitor_update_job(job,increments={'missed_samples':missed*len(target['names'])},
+                               missed_intervals=max(job['missed_intervals'],target['missed']))
+        if sample is not None:
+            target['completed'] += 1
+            sample.update(round=target['completed'],gap_before=bool(missed))
+            wave.extend((name,sample) for name in target['names'])
+            if sample.get('https',{}).get('error')=='local_api':
+                reason = '本机控制接口不可用，已结束本次记录'
+            if icmp and sample['icmp']['state'] in ('ok','fail'):
+                monitor_update_job(job,increments={'physical_samples':1})
+        if following < deadline:
+            heapq.heappush(queue,(following,index))
+
+    def flush():
+        nonlocal last_flush, round_started
+        if not wave:return
+        if invalid:
+            for _,sample in wave:
+                for kind in ('https','icmp'):
+                    if kind in sample:
+                        sample[kind] = {'state':'error','ms':None,'error':'context_unverified','at':sample[kind]['at']}
         with MONITOR_LOCK:
-            state=job.get('state')
-            if state=='running':state='cancelled' if MONITOR_CANCEL.is_set() else 'done'
-            monitor_update_job(job,state=state,phase='finished',finished_at=monitor_iso(time.time()),next_sample_at=None)
-        try:monitor_persist_session(job)
+            monitor_record_samples(job,wave,0)
+            completed = min(target['completed'] for target in targets)
+            if completed > job['rounds_completed']:
+                tick = time.monotonic()
+                job['last_round_seconds'] = round(tick-round_started,3)
+                round_started = tick
+            monitor_update_job(job,rounds_completed=completed,round=max(t['completed'] for t in targets))
+        wave.clear()
+        last_flush = time.monotonic()
+
+    def check_result():
+        nonlocal reason,invalid
+        try:
+            if check.result()[0] == context:return
+            reason = '网络路径或配置已变化'
+        except (RuntimeError,OSError):
+            reason = '无法校验本机网络环境'
+        invalid = True
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as verifier, \
+             concurrent.futures.ThreadPoolExecutor(max_workers=options['concurrency']) as pool:
+            while not MONITOR_CANCEL.is_set() and not reason:
+                current,tick = time.time(),time.monotonic()
+                if current < last_clock-2:
+                    invalid,reason = True,'系统时间已回拨'
+                    break
+                last_clock = current
+                if current>=deadline:break
+                if check and check.done():
+                    check_result()
+                    check = None
+                    if invalid:break
+                if check is None and tick-last_check>=CONTEXT_CHECK_SECONDS:
+                    check = verifier.submit(monitor_icmp_context,options) if icmp else verifier.submit(context_fingerprint)
+                    last_check = tick
+                for future in list(pending):
+                    if future.done():collect(future)
+                while not reason and not MONITOR_CANCEL.is_set() and len(pending)<options['concurrency'] and queue and queue[0][0]<=current:
+                    due,index = heapq.heappop(queue)
+                    skipped = max(0,int((current-due)//interval))
+                    pending[pool.submit(measure,targets[index])] = (index,due+skipped*interval,skipped)
+                if len(wave)>=(512 if icmp else 32) or tick-last_flush>=1 or not pending:
+                    flush()
+                monitor_update_job(job,phase='testing' if pending else 'waiting',in_flight=len(pending),
+                                   next_sample_at=monitor_iso(queue[0][0]) if queue else None)
+                if tick-last_persist>=5:monitor_persist_session(job);last_persist=tick
+                if tick-last_prune>=60:monitor_prune(current);last_prune=tick
+                if not pending and not queue:break
+                # Wake for the next due node even while slower futures are outstanding.
+                wait = min(.2,max(0,deadline-current))
+                if queue and len(pending)<options['concurrency']:
+                    wait = min(wait,max(0,queue[0][0]-current))
+                if pending:concurrent.futures.wait(pending,timeout=wait,return_when=concurrent.futures.FIRST_COMPLETED)
+                else:MONITOR_CANCEL.wait(wait)
+            while pending:
+                ready,_ = concurrent.futures.wait(pending,timeout=.2,return_when=concurrent.futures.FIRST_COMPLETED)
+                for future in ready:collect(future)
+                if check and check.done():
+                    check_result()
+                    check = None
+                if len(wave)>=32 or time.monotonic()-last_flush>=1:flush()
+            if not reason and not MONITOR_CANCEL.is_set() and time.time()>=deadline:
+                for due,index in queue:
+                    missed = max(0,math.ceil((deadline-due)/interval))
+                    target = targets[index]
+                    target['missed'] += missed
+                    monitor_update_job(job,increments={'missed_samples':missed*len(target['names'])},
+                                       missed_intervals=max(job['missed_intervals'],target['missed']))
+            if check:check_result()
+            flush()
+    except (OSError,sqlite3.Error):
+        reason = '无法保存新的探测记录'
+        monitor_update_job(job,persistence='error')
+    except Exception:
+        reason = '本机探测异常'
+    finally:
+        state = 'interrupted' if reason else 'cancelled' if MONITOR_CANCEL.is_set() else 'done'
+        monitor_update_job(job,state=state,reason=reason,phase='finished',finished_at=monitor_iso(time.time()),next_sample_at=None,in_flight=0)
+        try:monitor_persist_session(job);monitor_prune(time.time())
         except (OSError,sqlite3.Error):monitor_update_job(job,persistence='error')
         with MONITOR_LOCK:MONITOR_VIEW_CACHE.clear()
-        if job.get('owns_probe_lock',True) and PROBE_LOCK.locked():PROBE_LOCK.release()
+        if job.get('owns_probe_lock',not icmp) and PROBE_LOCK.locked():PROBE_LOCK.release()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2194,7 +2311,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):pass
-    def reply(self, status, obj): self.response(status,json.dumps(obj,ensure_ascii=False).encode())
+    def reply(self, status, obj): self.response(status,json.dumps(obj,ensure_ascii=False,separators=(',',':')).encode())
     def body(self):
         length = int(self.headers.get('Content-Length','0'))
         limit=512000 if urllib.parse.urlsplit(self.path).path in ('/api/stability/start','/api/monitor/start') else 4096
@@ -2238,7 +2355,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == '/api/monitor':
             if not self.authorized():return self.reply(401,{'error':'请连接本机助手'})
             query=urllib.parse.parse_qs(u.query)
-            try:return self.reply(200,monitor_view(self.headers.get('X-Netdash-Token',''),self.authorized(owner=True),query.get('id',[None])[0],query.get('node',[None])[0]))
+            try:return self.reply(200,monitor_view(self.headers.get('X-Netdash-Token',''),self.authorized(owner=True),query.get('id',[None])[0],query.get('node',[None])[0],query.get('view')==['live'],query.get('since',[None])[0]))
             except ValueError as e:return self.reply(400,{'error':str(e)})
             except RuntimeError as e:return self.reply(503,{'error':str(e)})
             except (OSError,sqlite3.Error):return self.reply(503,{'error':'无法读取本机持续探测记录'})

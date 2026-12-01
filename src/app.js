@@ -1,5 +1,5 @@
 import { createDemo, demoSample } from "./demo.js";
-import { targets, escape as e, scopeSummary, healthBucket, classify, leaves, nextDue, csv, filterNodeNames, batchSelect, probeStats, normalizeSamples, compareNodes } from "./model.js";
+import { targets, escape as e, scopeSummary, healthBucket, classify, leaves, nextDue, csv, filterNodeNames, batchSelect, probeStats, helperRow, supportsLiveHelper, compareNodes } from "./model.js";
 import { dnsTopology } from "./dns-view.js";
 import { history, save } from "./store.js";
 let lang = localStorage.getItem("net-lang") || (navigator.language.startsWith("zh") ? "zh" : "en");
@@ -8,9 +8,13 @@ let releaseLock = null;
 let resultTimer = null, persistTimer = null;
 const pendingSaves = /* @__PURE__ */ new Map();
 let routeIndex = 0, historySearch = "", historyKind = "all";
+let helperVersion = null, helperRead = 0, helperSavedAt = 0;
 let helperPolling = false, syncedAt = null, pollError = "";
-const defaultDraft = { mode: "https", target: "cloudflare", duration: 1800, interval: 15, timeout: 5e3, workers: 4 };
+const defaultDraft = { mode: "https", target: "cloudflare", duration: 1800, interval: 15, timeout: 5e3, workers: 16 };
 const draft = {...defaultDraft};
+function httpsWorkers() {
+  return conn?.kind === "helper" && !supportsLiveHelper(helperVersion) ? [2,4,8] : [2,4,8,16,32];
+}
 const fingerprint = (p, c) => JSON.stringify({ mode: c.mode, tun: c.tun, port: c["mixed-port"], nodes: Object.entries(p).map(([n, v]) => [n, v.type, v.now, v.all]).sort() });
 let page = "monitor", tab = "continuous", conn = null, proxies = {}, config = {}, connections = [], snapshot = null, selected = /* @__PURE__ */ new Set(), scope = "", search = "", sort = "best", sortDirection = 1, filter = "all", run = null, records = [], error = "", detailName = "", timer = null, inflight = /* @__PURE__ */ new Map(), busy = false, helperHistory = [];
 const stateText = (s) => ({ ok: t("响应", "Responding"), fail: t("探测失败", "Probe failed"), error: t("采集错误", "Collection error"), skipped: t("缺测", "Gap"), running: t("监测中", "Running"), paused: t("已暂停", "Paused"), done: t("已完成", "Completed"), cancelled: t("已停止", "Stopped"), interrupted: t("已中断", "Interrupted") })[s] || t("待测", "Pending");
@@ -23,13 +27,19 @@ function toast(s) {
   $("toast").style.display = "block";
   setTimeout(() => $("toast").style.display = "none", 5e3);
 }
-const active = () => run && ["running", "paused"].includes(run.state);
+const active = () => Boolean(conn && !viewingRecord && run && ["running", "paused"].includes(run.state));
 const emptySamples = [];
 function samples(name) {
   return rowIndex.get(name)?.samples || emptySamples;
 }
+const helperMetrics = new WeakMap();
 function stats(name) {
-  if (!metricsIndex.has(name)) metricsIndex.set(name, probeStats(rowIndex.get(name)));
+  if (!metricsIndex.has(name)) {
+    const row = rowIndex.get(name);
+    const measured = helperMetrics.get(row) || probeStats(row);
+    if (row && run?.executor === "helper") helperMetrics.set(row,measured);
+    metricsIndex.set(name,measured);
+  }
   return metricsIndex.get(name);
 }
 function probeMode() { return run?.options.mode || draft.mode; }
@@ -93,7 +103,7 @@ function render() {
     <div class="header-actions">${conn && !demoMode() ? `<small>${conn.kind === "helper" ? t("本机助手", "Local helper") : t("控制器直连", "Direct controller")}</small><button id="refresh" title="${t("刷新", "Refresh")}">↻</button>` : ""}
     <button id="language">${lang === "zh" ? "EN" : "中文"}</button>${demoMode() ? "" : `<button id="connectButton">${conn ? t("连接管理", "Connection") : t("连接本机", "Connect")}</button>`}</div></header>
     ${demoMode() ? `<div class="demo-banner"><b>${t("实时演示", "Live demo")}</b><span>${t("156 节点模拟数据 · 未访问本机网络", "156 simulated nodes · No local network access")}</span><button data-connect>${t("连接我的本机", "Connect my device")}</button><button id="exitDemo">${t("退出演示", "Exit demo")}</button></div>` : ""}
-    <main class="page">${error ? `<div class="notice" role="alert">${e(error)}</div>` : ""}
+    <main class="page">${conn?.kind === "helper" && helperVersion && !supportsLiveHelper(helperVersion) ? `<div class="notice" role="status">${t("检测到旧版 Mac 助手","Older Mac helper detected")} (v${e(helperVersion.replace(/^v/,""))}) · ${t("部分心跳数据可能缺失，请更新至 5.2.0 或以上并重启助手。","Some heartbeats may be missing. Update to 5.2.0 or later and restart the helper.")}</div>` : ""}${error ? `<div class="notice" role="alert">${e(error)}</div>` : ""}
     ${page === "history" ? historyView() : page === "topology" ? topology() : conn || run ? workspace() : landing()}</main>`;
   wire();
   if ($("nodeScroll")) {
@@ -122,6 +132,7 @@ function changeSelection(names, mode = "add") {
 }
 function taskTiming() {
   if (!run) return t("等待开始监测", "Awaiting first probe");
+  if (viewingRecord) return t("记录时状态 · ", "Recorded status · ") + stateText(run.state);
   const duration = Math.max(0, (run.finished || Date.now()) - run.started);
   let progress = elapsed(duration);
   if (active() && run.quick && run.options.rounds) {
@@ -129,6 +140,16 @@ function taskTiming() {
     progress += " · " + round + "/" + run.options.rounds + t(" 轮", " rounds");
   } else if (active() && run.options.duration) {
     progress += " / " + elapsed(run.options.duration * 1000);
+  }
+  let completed = run.roundsCompleted, fastest = run.round;
+  if (!run.quick && run.executor === "browser" && run.rows.length) {
+    const counts = run.rows.map(row => (row.totals?.tested || 0) + (row.totals?.error || 0));
+    completed = Math.min(...counts);
+    fastest = Math.max(...counts);
+  }
+  if (!run.quick && Number.isInteger(completed)) {
+    progress += " · " + t("全体完成 ", "All nodes completed ") + completed + t(" 轮", completed === 1 ? " round" : " rounds");
+    if (fastest > completed) progress += t("，最快 ", ", fastest ") + fastest + t(" 轮", fastest === 1 ? " round" : " rounds");
   }
   return progress + " · " + t("更新于 ", "Updated ") + clock(active() ? syncedAt || run.started : run.finished || syncedAt);
 }
@@ -139,7 +160,7 @@ function summary() {
     </div><div class="metric"><small>${t("节点健康分布", "Node health")} ${hint(t("失败率达到 20% 或连挂 2 次为异常。点击数字筛选。","At least 20% failures or two consecutive failures is abnormal. Select a count to filter."))}</small><div class="distribution">${Object.entries(counts).map(([key,n]) =>
       `<button data-filter="${key}" class="${key}" aria-pressed="${filter === key}"><b>${n}</b>${labels[key]}</button>`).join("")}</div></div>
     <div class="metric"><small>${lossLabel()} ${hint(t("成功与失败计入有效样本，采集错误与缺测除外。", "Valid samples include responses and probe failures. Errors and gaps are excluded."))}</small><strong>${pct(loss)}</strong><span>${tested.toLocaleString(lang)} ${t("个有效样本", "valid samples")}</span></div>
-    <div class="metric task"><small>${t("任务状态", "Session status")}</small><strong>${run?.state === "running" ? '<i class="pulse"></i>' : ""}${run ? stateText(run.state) : t("就绪", "Ready")}</strong><span id="taskTiming">${taskTiming()}</span></div>`;
+    <div class="metric task"><small>${t("任务状态", "Session status")}</small><strong>${active() && run.state === "running" ? '<i class="pulse"></i>' : ""}${viewingRecord ? t("历史快照", "Saved observation") : run ? stateText(run.state) : t("就绪", "Ready")}</strong><span id="taskTiming">${taskTiming()}</span></div>`;
 }
 function advancedFields() {
   const icmp = draft.mode === "icmp";
@@ -148,7 +169,7 @@ function advancedFields() {
     ${field("target", t("HTTPS 目标", "HTTPS target"), Object.keys(targets).map(n => [n,n]), icmp)}
     ${field("interval", t("采样间隔", "Interval"), (demoMode() ? [1] : icmp ? [1,2,5,10,15,30,60,300] : [15,30,60,300]).map(n => [n,n+" s"]), demoMode())}
     ${field("timeout", t("超时", "Timeout"), (icmp ? [1000,2000,3000,5000,8000] : [3000,5000,8000]).map(n => [n,n/1000+" s"]))}
-    ${field("workers", t("并发", "Concurrency"), (icmp ? [2,4,8,16,32,64,128] : [2,4,8]).map(n => [n,n]))}
+    ${field("workers", t("并发", "Concurrency"), (icmp ? [2,4,8,16,32,64,128] : httpsWorkers()).map(n => [n,n]))}
     ${conn?.kind === "helper" ? field("duration", t("观察时长", "Duration"), [[1800,"30 min"],[7200,"2 h"],[28800,"8 h"],[86400,"24 h"],[0,t("直到停止", "Until stopped")]], tab === "quick") : `<label class="field">${t("自定义时长（秒，0 为不限）","Duration (seconds, 0 for unlimited)")}<input id="duration" type="number" min="0" step="1" value="${draft.duration}" ${tab === "quick" ? "disabled" : ""}></label>`}
     ${run && !demoMode() ? `<button id="new">${t("新建监测","New session")}</button>` : ""}</div>`;
 }
@@ -266,14 +287,17 @@ async function refresh() {
   if (!source || demoMode()) return;
   try {
     if (conn.kind === "helper") {
-      const [cat, snap] = await Promise.all([api("/api/nodes"), api("/api/snapshot")]);
+      const [cat, snap, health] = await Promise.all([api("/api/nodes"), api("/api/snapshot"), api("/health").catch(() => null)]);
       if (source !== conn) return;
+      helperVersion = typeof health?.version === "string" ? health.version : null;
+      if (draft.mode === "https" && !httpsWorkers().includes(draft.workers)) draft.workers = 4;
       proxies = Object.fromEntries(cat.nodes.map((n) => [n.name, { type: n.type }]));
       for (const [n, g] of Object.entries(cat.groups)) proxies[n] = { all: g.members, now: g.selected, type: g.type };
       snapshot = snap;
       config = snap.clash;
       connections = snap.connections || [];
       await pollHelper();
+      if (run?.executor === "helper" && run.state === "running") viewingRecord = false;
     } else {
       const [p, c, k] = await Promise.all([api("/proxies"), api("/configs"), api("/connections")]);
       if (source !== conn) return;
@@ -302,6 +326,9 @@ function resetWorkspace() {
   demoRows.clear();
   selected.clear();
   helperHistory = [];
+  helperVersion = null;
+  helperSavedAt = 0;
+  helperRead++;
   syncedAt = null;
   pollError = error = detailName = search = scope = "";
   routeIndex = 0;
@@ -365,21 +392,22 @@ function startDemo(names, opts) {
   timer = setTimeout(tick, 1000);
 }
 function connectDialog() {
-  if (busy || (active() && !demoMode())) {
+  if (busy || (active() && conn.kind === "direct")) {
     toast(t("请先停止当前任务再管理连接", "Stop the current session before changing connections"));
     return;
   }
   const dialog = $("connect");
   const origin = location.origin;
+  const preferHelper = origin === "http://127.0.0.1:17890" || run?.executor === "helper";
   const controller = conn?.kind === "direct" ? conn.url : "http://127.0.0.1:9090";
   dialog.innerHTML = `<button class="close" data-close aria-label="${t("关闭","Close")}">✕</button><h2>${t("连接我的本机", "Connect my device")}</h2>
-    <details class="connection-card" name="method" open><summary>${t("网页直连 Clash / Mihomo", "Direct Clash / Mihomo connection")}</summary>
+    <details class="connection-card" name="method" ${preferHelper ? "" : "open"}><summary>${t("网页直连 Clash / Mihomo", "Direct Clash / Mihomo connection")}</summary>
     <form id="connectForm"><label class="field">${t("控制器地址", "Controller URL")}<input id="url" required value="${e(controller)}"></label>
     <div class="port-chips">${[9090,9097].map(port => `<button type="button" data-port="${port}">127.0.0.1:${port}</button>`).join("")}</div>
     <label class="field">Secret <input id="secret" type="password" autocomplete="off" placeholder="${t("可选","Optional")}"></label>
     <button class="primary">${t("连接并验证","Connect & verify")}</button></form>
     <details class="cors"><summary>${t("配置 CORS 权限", "Configure CORS")}</summary><pre id="yaml"></pre><button id="copyYaml">${t("一键复制 YAML", "Copy YAML")}</button></details></details>
-    <details class="connection-card" name="method"><summary>${t("Mac 本地助手", "Mac local helper")} <small>${t("推荐长时监测", "For long sessions")}</small></summary>
+    <details class="connection-card" name="method" ${preferHelper ? "open" : ""}><summary>${t("Mac 本地助手", "Mac local helper")} <small>${t("推荐长时监测", "For long sessions")}</small></summary>
     <p>${t("后台持续监测、入口 ICMP 与系统 DNS。需要 Python 3.9+。", "Background monitoring, ingress ICMP and system DNS. Requires Python 3.9+.")}</p>
     <a href="https://github.com/cookyecat/Test-Your-Clash/releases/latest" target="_blank" rel="noreferrer">${t("下载助手", "Download helper")}</a> <button id="pair">${t("启动并授权", "Launch & authorize")}</button></details>
     <details class="connection-card" name="method"><summary>${t("零 CORS 本机模式", "Same-origin local mode")} <small>external-ui</small></summary>
@@ -461,6 +489,11 @@ function connectDialog() {
   };
 }
 async function pair(signal, accept) {
+  if (location.protocol !== "https:") {
+    location.href = "netstatus://open";
+    $("connectionError").textContent = t("助手将在新窗口打开已授权的本机面板。","The helper will open an authorized local dashboard in a new window.");
+    return;
+  }
   const challenge = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
   location.href = "netstatus://connect?origin=" + encodeURIComponent(location.origin) + "&challenge=" + challenge;
   $("connectionError").textContent = t("请在 Mac 上核对来源并授权…", "Confirm the website origin on your Mac…");
@@ -528,6 +561,7 @@ async function start() {
       persist();
       schedule();
     }
+    viewingRecord = false;
     render();
   } catch (err) {
     releaseLock?.();
@@ -545,18 +579,23 @@ function schedule() {
     stop("done");
     return;
   }
-  if (o.rounds && r.rows.every((row) => row.samples.filter((s) => s.state !== "skipped").length >= o.rounds)) {
+  if (o.rounds && r.rows.every((row) => (row.totals.tested + row.totals.error) >= o.rounds)) {
     stop("done");
     return;
   }
-  const due = r.rows.filter((row) => !inflight.has(row.name) && row.due <= now && (!o.rounds || row.samples.filter((s) => s.state !== "skipped").length < o.rounds)).sort((a, b) => a.due - b.due);
+  const due = r.rows.filter((row) => !inflight.has(row.name) && row.due <= now && (!o.rounds || (row.totals.tested + row.totals.error) < o.rounds)).sort((a, b) => a.due - b.due);
   while (inflight.size < o.workers && due.length) {
     const row = due.shift(), control = new AbortController();
     inflight.set(row.name, control);
     if (now - row.due >= o.interval * 1e3) append(row, { state: "skipped", at: now, reason: "Missed interval" });
     measure(r, row, control);
   }
-  timer = setTimeout(schedule, 200);
+  const waiting = r.rows.filter(row => !inflight.has(row.name) && (!o.rounds || row.totals.tested + row.totals.error < o.rounds));
+  const next = Math.min(...waiting.map(row => row.due), o.duration ? r.started + o.duration * 1000 : Infinity);
+  if (Number.isFinite(next) && (inflight.size < o.workers || o.duration)) {
+    const wake = inflight.size < o.workers ? next : r.started + o.duration * 1000;
+    timer = setTimeout(schedule, Math.min(2147483647,Math.max(0,wake-Date.now())));
+  }
 }
 function append(row, s) {
   row.samples.push(s);
@@ -588,6 +627,10 @@ async function measure(r, row, control) {
       updateResults();
     }
     if (inflight.get(row.name) === control) inflight.delete(row.name);
+    if (run === r && r.state === "running") {
+      clearTimeout(timer);
+      timer = setTimeout(schedule,0);
+    }
   }
 }
 function updateResults() {
@@ -601,7 +644,7 @@ function updateResults() {
     $("pollError").textContent = pollError;
     $("pollError").hidden = !pollError;
     refreshTable();
-  }, 500);
+  }, run?.executor === "helper" ? 0 : 500);
 }
 async function stop(state = "cancelled") {
   clearTimeout(timer);
@@ -609,6 +652,9 @@ async function stop(state = "cancelled") {
   if (run?.executor === "helper" && active()) {
     try {
       await api(run.quick ? "/api/stability/stop" : "/api/monitor/stop", { method: "POST", body: { id: run.id } });
+      await pollHelper(run.quick);
+      render();
+      return;
     } catch (err) {
       toast(err.message);
       return;
@@ -641,18 +687,47 @@ function pause() {
   persist();
   render();
 }
-async function pollHelper(quick = run?.quick || false, id) {
+async function pollHelper(quick = run?.quick || false, id, incremental = false) {
   const source = conn;
   if (source?.kind !== "helper") return;
-  const data = await api(quick ? "/api/stability" : "/api/monitor" + (id ? "?id=" + encodeURIComponent(id) : "") + (detailName ? (id ? "&" : "?") + "node=" + encodeURIComponent(detailName) : ""));
-  if (source !== conn) return;
-  const j = quick ? data.job : data.monitor;
-  helperHistory = data.history || [];
-  syncedAt = Date.now(); pollError = "";
-  if (!j) return;
-  const metric = j.options.mode === "icmp" ? "icmp" : "https";
-  run = { id: j.id, executor: "helper", quick, round:j.round, state: j.state, started: Date.parse(j.started_at), finished: j.finished_at ? Date.parse(j.finished_at) : null, options: { mode: j.options.mode, target: j.options.target, interval: j.options.interval_seconds, timeout: j.options.timeout_ms, duration: j.options.duration_seconds, rounds: j.options.rounds }, rows: j.rows.map((row) => ({ name: row.name, summary: row[metric], samples: normalizeSamples(row.samples || row.recent || [], metric) })) };
-  persist();
+  const requestId = ++helperRead;
+  const query = new URLSearchParams();
+  if (!quick) {
+    query.set("view","live");
+    if (id) query.set("id",id);
+    if (id && detailName) query.set("node",detailName);
+    else if (incremental && !id && run?.executor === "helper" && run.cursor) query.set("since",run.cursor);
+  }
+  const pollingQuick = quick && run?.quick && run.state === "running";
+  const data = await api(quick ? pollingQuick ? "/api/stability?history=0" : "/api/stability" : "/api/monitor?" + query);
+  if (source !== conn || requestId !== helperRead) return false;
+  const recovered = Boolean(pollError);
+  pollError = "";
+  if (data.unchanged) return recovered;
+  if (data.changed_rows) {
+    const changed = new Map(data.changed_rows.map(row => [row.name,row]));
+    const metric = run.options.mode === "icmp" ? "icmp" : "https";
+    run = {...run, cursor:data.cursor, round:data.round, roundsCompleted:data.rounds_completed,
+      rows:run.rows.map(row => changed.has(row.name) ? helperRow(changed.get(row.name),metric,row) : row)};
+  } else {
+    const j = quick ? data.job : data.monitor;
+    if (data.history_included !== false) helperHistory = data.history || [];
+    if (!j) return recovered;
+    const metric = j.options.mode === "icmp" ? "icmp" : "https";
+    const previous = run?.executor === "helper" && j.id === run.id ? new Map(run.rows.map(row => [row.name,row])) : new Map();
+    run = {id:j.id, executor:"helper", quick, cursor:j.cursor, round:j.round, roundsCompleted:j.rounds_completed,
+      state:j.state, started:Date.parse(j.started_at), finished:j.finished_at ? Date.parse(j.finished_at) : null,
+      options:{mode:j.options.mode, target:j.options.target, interval:j.options.interval_seconds, timeout:j.options.timeout_ms,
+        duration:j.options.duration_seconds, rounds:j.options.rounds},
+      rows:j.rows.map(row => helperRow(row,metric,previous.get(row.name)))};
+    if (!previous.size) helperSavedAt = 0;
+  }
+  syncedAt = Date.now();
+  if (run.state !== "running" || syncedAt-helperSavedAt >= 15000) {
+    persist();
+    helperSavedAt = syncedAt;
+  }
+  return true;
 }
 async function showDetail(name) {
   detailName = name;
@@ -757,7 +832,7 @@ function wire() {
   });
   document.querySelectorAll("[data-preset]").forEach(b => b.onclick = () => {
     const preset = b.dataset.preset, mode = preset === "icmp" ? "icmp" : "https";
-    if (draft.mode !== mode) Object.assign(draft, mode === "icmp" ? {interval:1,timeout:1000,workers:32} : {interval:15,timeout:5000,workers:4});
+    if (draft.mode !== mode) Object.assign(draft, mode === "icmp" ? {interval:1,timeout:1000,workers:32} : {interval:15,timeout:5000,workers:httpsWorkers().includes(16) ? 16 : 4});
     draft.mode = mode;
     tab = preset === "quick" ? "quick" : "continuous";
     render();
@@ -834,7 +909,7 @@ function wire() {
     if (active()) return;
     await pollHelper(false, b.dataset.helperHistory);
     page = "monitor";
-    viewingRecord = true;
+    viewingRecord = run?.state !== "running";
     selected.clear();
     scope = search = "";
     filter = "all";
@@ -887,7 +962,7 @@ window.addEventListener("pagehide", () => {
 });
 setInterval(async () => {
   const current = run;
-  if (!conn || conn.kind !== "direct" || current?.state !== "running" || document.hidden) return;
+  if (viewingRecord || !conn || conn.kind !== "direct" || current?.state !== "running" || document.hidden) return;
   try {
     const [p, c] = await Promise.all([api("/proxies"), api("/configs")]);
     if (run === current && fingerprint(p.proxies, c) !== current.fingerprint) {
@@ -904,12 +979,11 @@ setInterval(async () => {
 setInterval(async () => {
   if (document.hidden) return;
   if (active() && $("taskTiming")) $("taskTiming").textContent = taskTiming();
-  if (conn?.kind !== "helper" || busy || helperPolling) return;
+  if (viewingRecord || conn?.kind !== "helper" || busy || helperPolling) return;
   if (run?.executor === "helper" && run.state === "running") {
     try {
       helperPolling = true;
-      await pollHelper();
-      updateResults();
+      if (await pollHelper(run.quick,undefined,true)) updateResults();
     } catch (err) {
       pollError = err.message;
       updateResults();

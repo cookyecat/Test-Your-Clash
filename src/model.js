@@ -131,3 +131,19 @@ export function compareNodes(a, b, key, direction, getStats) {
   if (missing(av) || missing(bv)) return missing(av)===missing(bv) ? a.localeCompare(b) : missing(av)?1:-1;
   return direction * (av-bv) || a.localeCompare(b);
 }
+
+export function supportsLiveHelper(version) {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)([-+].*)?$/.exec(version || "");
+  if (!match) return false;
+  const [major, minor, patch] = match.slice(1, 4).map(Number);
+  return major > 5 || major === 5 && (minor > 2 || minor === 2 && (patch > 0 || !match[4]?.startsWith("-")));
+}
+
+export function helperRow(row, metric, previous) {
+  const summary = row[metric];
+  const samples = row.samples?.length ? row.samples : row.recent || [];
+  if (previous && summary?.last_sample_at && previous.summary?.last_sample_at === summary.last_sample_at &&
+      previous.summary.tested === summary.tested && previous.summary.errors === summary.errors &&
+      previous.summary.skipped === summary.skipped && previous.samples.length === samples.length) return previous;
+  return {name:row.name, summary, samples:normalizeSamples(samples, metric)};
+}

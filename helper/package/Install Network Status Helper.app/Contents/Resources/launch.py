@@ -1,6 +1,6 @@
 """macOS native launcher for a read-only local helper. Never executes website commands."""
 from __future__ import annotations
-import json, os, pathlib, re, subprocess, sys, time, urllib.parse, urllib.request, urllib.error
+import json, os, pathlib, re, signal, subprocess, sys, time, urllib.parse, urllib.request, urllib.error
 
 RESOURCE = pathlib.Path(__file__).resolve().parent
 STATE = pathlib.Path.home()/'Library/Application Support/Network Status Helper/session.json'
@@ -35,38 +35,87 @@ def validate(raw):
     if not re.fullmatch('[A-Za-z0-9_-]{32,100}',challenge):raise ValueError('Invalid one-time challenge')
     return origin,challenge
 
-def ensure():
+def health_status():
     try:health=http('/health')
-    except Exception:health=None
-    if health is not None and (not isinstance(health,dict) or health.get('service')!='network-status-helper'):
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason,ConnectionRefusedError):return None
+        raise
+    if not isinstance(health,dict) or health.get('service')!='network-status-helper':
         raise RuntimeError('17890 端口返回了其他服务的响应。')
+    return health
+
+
+def stop_listener():
+    state=json.loads(STATE.read_text())
+    session=http('/api/local-session',{},state['admin'])
+    try:job=http('/api/stability?history=0',token=session['token']).get('job')
+    except Exception:job=None
+    try:service_job=http('/api/services',token=session['token']).get('job')
+    except Exception:service_job=None
+    try:
+        monitor_view=http('/api/monitor',token=session['token'],timeout=15)
+        monitor_job=monitor_view.get('active') or monitor_view.get('monitor')
+    except urllib.error.HTTPError as exc:
+        if exc.code==404:monitor_job=None
+        else:raise RuntimeError('暂时无法确认持续监测状态，请刷新页面后重试更新。') from exc
+    except Exception as exc:
+        raise RuntimeError('暂时无法确认持续监测状态，请刷新页面后重试更新。') from exc
+    if monitor_job and monitor_job.get('state')=='running':
+        raise RuntimeError('持续监测正在运行，请先在页面停止并保存，再更新助手。')
+    if (job and job.get('state')=='running') or (service_job and service_job.get('state')=='running'):
+        raise RuntimeError('检测正在运行，请停止后再次打开助手。')
+    http('/api/stop',{},token=session['token'])
+    for _ in range(50):
+        try:
+            if health_status() is None:return
+        except ConnectionResetError:
+            pass  # The old listener may close an accepted socket during shutdown.
+        time.sleep(.2)
+    raise RuntimeError('旧助手仍在退出，请稍后再次打开。')
+
+
+def collector_command(command, destination):
+    # The native launcher starts exactly one script argument after the Python executable.
+    parent = re.escape(str(destination.parent))
+    bundle = re.escape(destination.name)
+    paths = parent + r'/(?:' + bundle + r'(?:\.backup-[^/\s]+)?|\.backup-[^/\s]+/' + bundle + r')/Contents/Resources/collector\.py'
+    match = re.fullmatch(r'(.+?) (' + paths + r')', command)
+    if not match:return False
+    interpreter = pathlib.Path(match[1])
+    return interpreter.is_absolute() and re.fullmatch(r'python(?:\d+(?:\.\d+)*)?',interpreter.name,re.I) is not None and interpreter.is_file()
+
+
+def collectors(destination):
+    listing = subprocess.run(['/bin/ps','-ww','-U',str(os.getuid()),'-o','pid=,args='],
+                             check=True,capture_output=True,text=True)
+    found = set()
+    for line in listing.stdout.splitlines():
+        fields = line.strip().split(None,1)
+        if len(fields)==2 and collector_command(fields[1],destination):
+            found.add(int(fields[0]))
+    return found
+
+
+def stop_installed(destination):
+    if health_status():
+        stop_listener()
+    for pid in collectors(destination):
+        # Recheck ownership and argv immediately before signalling an orphaned collector.
+        if pid in collectors(destination):
+            try:os.kill(pid,signal.SIGTERM)
+            except ProcessLookupError:pass
+    for _ in range(25):
+        if not collectors(destination):return
+        time.sleep(.2)
+    raise RuntimeError('旧助手进程仍在退出，安装尚未替换应用。')
+
+
+def ensure():
+    health = health_status()
     if health:
         state=json.loads(STATE.read_text())
         if health.get('version')==VERSION:return state
-        # Native reinstall upgrades only this helper. Never restart Clash or system networking.
-        session=http('/api/local-session',{},state['admin'])
-        try:job=http('/api/stability',token=session['token']).get('job')
-        except Exception:job=None
-        try:service_job=http('/api/services',token=session['token']).get('job')
-        except Exception:service_job=None
-        try:
-            monitor_view=http('/api/monitor',token=session['token'],timeout=15)
-            monitor_job=monitor_view.get('active') or monitor_view.get('monitor')
-        except urllib.error.HTTPError as exc:
-            if exc.code==404:monitor_job=None
-            else:raise RuntimeError('暂时无法确认持续监测状态，请刷新页面后重试更新。') from exc
-        except Exception as exc:
-            raise RuntimeError('暂时无法确认持续监测状态，请刷新页面后重试更新。') from exc
-        if monitor_job and monitor_job.get('state')=='running':
-            raise RuntimeError('持续监测正在运行，请先在页面停止并保存，再更新助手。')
-        if (job and job.get('state')=='running') or (service_job and service_job.get('state')=='running'):
-            raise RuntimeError('检测正在运行，请停止后再次打开助手。')
-        http('/api/stop',{},token=session['token'])
-        for _ in range(30):
-            time.sleep(.2)
-            try:http('/health')
-            except Exception:break
-        else:raise RuntimeError('旧助手仍在退出，请稍后再次打开。')
+        stop_listener()
     env=os.environ.copy();env['NETDASH_HTML']=str(RESOURCE/'index.html');env['NETDASH_PORT']='17890'
     logdir=STATE.parent;logdir.mkdir(parents=True,exist_ok=True);os.chmod(logdir,0o700)
     with (logdir/'helper.log').open('ab') as log:

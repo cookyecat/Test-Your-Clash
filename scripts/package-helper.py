@@ -3,7 +3,7 @@ from pathlib import Path
 import ast,plistlib,shutil,zipfile
 root=Path('.internal/helper-package')
 if root.exists():shutil.rmtree(root)
-shutil.copytree('helper/package',root)
+shutil.copytree('helper/package',root,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
 resources=root/'Install Network Status Helper.app/Contents/Resources'
 module=ast.parse(Path('helper/collector.py').read_text())
 version=next(ast.literal_eval(n.value) for n in module.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='VERSION' for t in n.targets))
