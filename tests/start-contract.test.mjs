@@ -29,3 +29,18 @@ for (const tab of ['continuous', 'quick', 'icmp']) {
     assert.equal(context.busy, false);
   });
 }
+
+test('implicit Start uses filtered order and caps a large scope without changing checkboxes', async () => {
+  const matching = Array.from({length: 505}, (_, i) => "node " + (505 - i));
+  const selected = new Set(), notices = [];
+  let payload;
+  await vm.runInNewContext(handler + '; start()', {
+    busy:false, active:()=>false, conn:{kind:'helper'}, selected, filteredNames:()=>matching,
+    tab:'quick', draft:{mode:'https'}, $:()=>({value:1}), t:(_,en)=>en,
+    api:async (_,request)=>{ payload=request.body; }, pollHelper:async()=>{}, render:()=>{},
+    toast:message=>notices.push(message), releaseLock:null
+  });
+  assert.deepEqual(Array.from(payload.nodes), matching.slice(0,500));
+  assert.equal(selected.size,0);
+  assert.ok(notices.some(message => message.includes('500')));
+});

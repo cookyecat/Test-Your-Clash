@@ -19,3 +19,8 @@ test('nested ICMP, legacy flat data and absent metric normalize honestly',()=>{
  assert.deepEqual(rows.map(s=>s.state),['fail','skipped','ok']);
  assert.equal(rows[2].ms,2);
 });
+test('helper quick summaries retain the latest raw latency and continuous summaries supply the session mean',()=>{
+ const samples=[{state:'ok',ms:65}];
+ assert.equal(probeStats({summary:{ok:1,failed:0},samples}).lastMs,65);
+ assert.equal(probeStats({summary:{mean_ms:40},samples}).mean,40);
+});

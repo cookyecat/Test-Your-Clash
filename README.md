@@ -15,6 +15,10 @@ npm run preview
 
 The deployable website is `.internal/dist/index.html`; `CNAME` is copied alongside it. Source modules are intentionally tracked instead of the generated HTML. Open the preview at http://127.0.0.1:4173. Build and test output must remain under `.internal/`.
 
+## Live demo
+
+Choose **Try live demo (156 nodes)** on either workspace landing page, or open the built HTML with `?demo=1`. The demo starts with 24 observations per node, five proxy groups, a DNS configuration graph and twelve connections. Start monitoring to add one simulated round per second. Exit demo returns to the disconnected workspace. Demo sampling runs in memory and leaves local observation history untouched.
+
 ## Connect
 
 Enter your controller URL (default `http://127.0.0.1:9090`) and optional Secret. Allow the exact website origin in Mihomo CORS settings and approve your browser's local-network permission. Connection failures may be indistinguishable from CORS and permission denials. An alternative is to serve the built HTML using Mihomo `external-ui`.
@@ -48,7 +52,9 @@ Old `network-dashboard/v1` snapshots can be imported as read-only topology evide
 
 The Network map begins with a clickable DNS configuration graph: system resolvers, Clash DNS, domain policies, default/fallback upstreams, proxy/direct hostname resolvers, and bootstrap resolution. Solid facts come from the helper/snapshot; unobserved paths remain unknown. DNS upstream branches are alternatives by purpose, never displayed as sequential network hops. Importing a snapshot disconnects the live view so historical data cannot be mistaken for live controller state.
 
-For hundreds of nodes, choose a group (or All nodes) and click **Select all matches (N)**. Selection includes offscreen rows, honors both search and issue filters, and accumulates across groups with duplicate nodes removed. **Select entire scope**, **Invert matches**, and the table-header checkbox share these rules. Sessions are limited to 500 nodes; larger selections are rejected without silently truncating. Use **Select first 500** explicitly when needed. Probe concurrency stays bounded, and UI/storage updates are coalesced for large batches.
+Choose a scope, search and health filter, then start monitoring. With no checkboxes selected, the session uses the matching rows in the displayed order, up to the first 500. Checking a node opens bulk controls. Explicit selections accumulate across scopes, deduplicate names and take priority over the current filter. The header selects all matching rows, including offscreen rows. Explicit selections over 500 are rejected.
+
+The default order ranks measured nodes by failure percentage, then mean latency. The health summary covers the chosen scope. Stable nodes have zero failures. Nodes with at least 20% failures or two consecutive failures are abnormal. Other measured nodes with failures are jittery. Nodes without valid samples are pending. Click any count to filter the table, or the best node to inspect its latency chart.
 
 Run `node tests/mock-controller.mjs --large` for a synthetic 300-node controller. `tests/fixtures/dns-snapshot.json` is a small synthetic DNS fixture for the import UI. Neither fixture contains user configuration or contacts real DNS/proxy servers.
 

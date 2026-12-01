@@ -38,7 +38,14 @@ export function csv(rows) {
   return "\uFEFF" + rows.map((r) => r.map((v) => '"' + String(v ?? "").replace(/^[=+@-]/, "'$&").replaceAll('"', '""') + '"').join(",")).join("\r\n");
 }
 export function filterNodeNames(names, search, filter, getStats) {
-  return names.filter((name) => name.toLowerCase().includes(search.toLowerCase())).filter((name) => filter === "all" || getStats(name).fail > 0 || getStats(name).error > 0);
+  const query = search.trim().toLowerCase();
+  return names.filter(name => {
+    if (!name.toLowerCase().includes(query)) return false;
+    if (filter === "all") return true;
+    const stats = getStats(name);
+    if (filter === "issues") return stats.fail > 0 || stats.error > 0;
+    return healthBucket(stats) === filter;
+  });
 }
 export function batchSelect(current, candidates, mode = "add", limit = 500) {
   const next = new Set(current);
@@ -74,12 +81,46 @@ export function probeStats(row) {
     recentTested:recent.tested, streak:total?.current_failure_streak ?? streak,
     lastState:total?.last_state ?? last?.state,
     lastAt:total?.last_sample_at ? Date.parse(total.last_sample_at) : last?.at,
-    lastMs:total ? total.last_ms : last?.state==='ok' ? last.ms:null,
-    mean:total?.avg_ms ?? (lat.length ? lat.reduce((a,b)=>a+b,0)/lat.length:null)};
+    lastMs:total?.last_ms !== undefined ? total.last_ms : last?.state==='ok' ? last.ms:null,
+    mean:total?.mean_ms ?? total?.avg_ms ?? (lat.length ? lat.reduce((a,b)=>a+b,0)/lat.length:null)};
+}
+
+export function healthBucket(stats) {
+  if (!stats.tested) return "pending";
+  if (stats.streak >= 2 || stats.loss >= 20) return "abnormal";
+  return stats.loss > 0 ? "jitter" : "stable";
+}
+
+export function scopeSummary(names, getStats) {
+  const counts = {stable: 0, jitter: 0, abnormal: 0, pending: 0};
+  let best = null, tested = 0, failed = 0;
+  for (const name of names) {
+    const s = getStats(name);
+    counts[healthBucket(s)]++;
+    tested += s.tested;
+    failed += s.fail;
+    if (s.loss === 0 && Number.isFinite(s.mean) &&
+        (!best || s.mean < best.mean || (s.mean === best.mean && name.localeCompare(best.name) < 0))) {
+      best = {name, mean: s.mean};
+    }
+  }
+  return {counts, best, tested, loss: tested ? failed / tested * 100 : null};
 }
 
 export function compareNodes(a, b, key, direction, getStats) {
   if (key === 'name') return direction * a.localeCompare(b);
+  if (key === 'best' || key === 'issues') {
+    const left = getStats(a), right = getStats(b);
+    if (left.tested && right.tested) {
+      if (key === 'issues') {
+        const priority = {abnormal: 0, jitter: 1, stable: 2};
+        const order = priority[healthBucket(left)] - priority[healthBucket(right)] || right.loss - left.loss;
+        if (order) return order;
+      }
+      return left.loss - right.loss || (left.mean ?? Infinity) - (right.mean ?? Infinity) || a.localeCompare(b);
+    }
+    return Number(!!right.tested) - Number(!!left.tested) || a.localeCompare(b);
+  }
   const value = name => {
     const s = getStats(name);
     if (key === 'status') return ({fail:4,error:3,skipped:2,ok:1})[s.lastState] ?? null;
